@@ -1,0 +1,192 @@
+<!DOCTYPE html>
+<html lang="hi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#111827">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>AI Video Maker</title>
+<link rel="manifest" id="mf">
+<link rel="icon" id="ic">
+<style>
+*{box-sizing:border-box}
+body{margin:0;font-family:system-ui,"Noto Sans Devanagari",sans-serif;background:#111827;color:#f3f4f6;padding:14px;max-width:560px;margin:auto}
+h1{font-size:20px;margin:4px 0 12px}
+label{display:block;margin:12px 0 4px;font-size:14px;color:#cbd5e1}
+textarea,input,select{width:100%;padding:10px;border-radius:8px;border:1px solid #374151;background:#1f2937;color:#f3f4f6;font-size:16px}
+textarea{min-height:150px}
+button{width:100%;padding:14px;margin-top:14px;border:0;border-radius:10px;background:#f59e0b;color:#111;font-size:17px;font-weight:700}
+button.s{background:#374151;color:#f3f4f6;font-size:14px;padding:10px}
+button:disabled{opacity:.5}
+#log{font-size:13px;color:#a7f3d0;margin-top:10px;white-space:pre-wrap;min-height:20px}
+canvas{width:100%;max-width:360px;display:block;margin:12px auto;border-radius:10px;background:#000}
+.row{display:flex;gap:8px}.row>*{flex:1}
+small{color:#94a3b8}
+a.dl{display:block;text-align:center;background:#10b981;color:#052e16;padding:14px;border-radius:10px;font-weight:700;margin-top:10px;text-decoration:none;font-size:17px}
+progress{width:100%;height:14px}
+details{margin-top:12px}
+</style>
+</head>
+<body>
+<h1>🎬 AI Video Maker</h1>
+<label>Kahani (Hindi mein likho, har vakya ek scene banega)</label>
+<textarea id="story" placeholder="Ek gaon mein Raghu naam ka kisan rehta tha। Uski zameen sukhi thi। ..."></textarea>
+<label>Character ka description (har image mein same rahega, English mein)</label>
+<input id="chr" value="a middle-aged Indian farmer with a saffron turban, thick black moustache, white kurta, weathered face">
+<div class="row">
+<div><label>Zyada se zyada scenes</label><select id="maxs"><option>6</option><option selected>8</option><option>11</option><option>14</option></select></div>
+<div><label>Har scene (second)</label><select id="sec"><option>3</option><option selected>5</option><option>7</option><option>9</option></select></div>
+</div>
+<label>Voice-over mp3 (optional, apni recorded voice ya koi mp3 file)</label>
+<input type="file" id="aud" accept="audio/*">
+<details><summary>Optional settings</summary>
+<label>Pollinations API key (optional, sirf is phone mein save hoti hai)</label>
+<input id="key" type="password" placeholder="khali chhod sakte ho">
+<button class="s" id="sk">Key save karo</button>
+</details>
+<button id="go">Video banao</button>
+<progress id="pg" value="0" max="1" hidden></progress>
+<div id="log"></div>
+<canvas id="cv" width="720" height="1280"></canvas>
+<div id="out"></div>
+<button class="s" id="spk" hidden>🔊 Voice-over sunao (sirf sunne ke liye, video mein nahi judti)</button>
+<small>Free image tool dheere chalta hai (~1 image / 45 second). Video file tab banti hai jab screen on rahe, isliye is page ko khula rakho.</small>
+<script>
+(function(){
+// ---- PWA bits (inline, so only one file is needed)
+var ico='data:image/svg+xml,'+encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><rect width="512" height="512" rx="90" fill="#f59e0b"/><polygon points="190,140 190,372 380,256" fill="#111827"/></svg>');document.getElementById('ic').href=ico;
+try{var m={name:"AI Video Maker",short_name:"VideoMaker",display:"standalone",background_color:"#111827",theme_color:"#111827",start_url:location.pathname,icons:[{src:ico,sizes:"512x512",type:"image/svg+xml",purpose:"any"}]};
+document.getElementById('mf').href=URL.createObjectURL(new Blob([JSON.stringify(m)],{type:"application/manifest+json"}));}catch(e){}
+
+var $=function(i){return document.getElementById(i)};
+var W=720,H=1280,cv=$('cv'),ctx=cv.getContext('2d');
+var log=function(t){$('log').textContent=t};
+$('key').value=localStorage.getItem('pk')||'';
+$('sk').onclick=function(){localStorage.setItem('pk',$('key').value.trim());log('Key save ho gayi.')};
+['story','chr'].forEach(function(i){var v=localStorage.getItem(i);if(v)$(i).value=v;$(i).oninput=function(){localStorage.setItem(i,$(i).value)}});
+
+function sleep(ms){return new Promise(function(r){setTimeout(r,ms)})}
+function split(t,max){
+  var p=t.replace(/\r/g,'').split(/(?<=[।\.\!\?])\s+|\n+/).map(function(s){return s.trim()}).filter(Boolean);
+  while(p.length>max){ // merge shortest neighbours
+    var bi=0,bl=1e9;for(var i=0;i<p.length-1;i++){var l=p[i].length+p[i+1].length;if(l<bl){bl=l;bi=i}}
+    p.splice(bi,2,p[bi]+' '+p[bi+1]);
+  }
+  return p;
+}
+async function fetchT(url,opt,ms){
+  var c=new AbortController();var t=setTimeout(function(){c.abort()},ms||120000);
+  try{opt=opt||{};opt.signal=c.signal;return await fetch(url,opt)}finally{clearTimeout(t)}
+}
+async function enPrompts(scenes,chr){
+  // ask Pollinations text model to turn each Hindi line into an English visual description
+  try{
+    var q='Translate each numbered Hindi story line into a short English visual scene description for a realistic photo (what is visible: place, objects, action, light). One per line, same numbering, no extra text.\n'+scenes.map(function(s,i){return (i+1)+'. '+s}).join('\n');
+    var r=await fetchT('https://text.pollinations.ai/openai',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({model:'openai-fast',messages:[{role:'user',content:q}]})},60000);
+    var j=await r.json();var txt=j.choices[0].message.content;
+    var out=[];txt.split('\n').forEach(function(l){var m=l.match(/^\s*(\d+)[\.\)]\s*(.+)/);if(m)out[+m[1]-1]=m[2]});
+    if(out.filter(Boolean).length>=scenes.length*0.8)return scenes.map(function(s,i){return out[i]||s});
+  }catch(e){}
+  return scenes;
+}
+async function genImage(prompt,seed){
+  var key=localStorage.getItem('pk')||'';
+  var url='https://image.pollinations.ai/prompt/'+encodeURIComponent(prompt)+'?width=720&height=1280&nologo=true&seed='+seed+(key?'&key='+encodeURIComponent(key):'');
+  for(var a=0;a<8;a++){
+    var wait=15;
+    try{
+      var r=await fetchT(url,{},150000);
+      if(r.ok){var b=await r.blob();if(b.type.indexOf('image')==0)return await createImageBitmap(b)}
+      var ra=parseInt(r.headers.get('retry-after'));if(ra>0&&ra<120)wait=ra+2;
+    }catch(e){}
+    for(var k=wait;k>0;k--){log(log.base+'\n(free tool ki line lagi hai, '+k+' second mein dobara koshish, '+(a+1)+'/8)');await sleep(1000)}
+  }
+  return null;
+}
+function wrap(t,mw){
+  var ws=t.split(/\s+/),lines=[],cur='';
+  ws.forEach(function(w){var x=cur?cur+' '+w:w;if(ctx.measureText(x).width>mw&&cur){lines.push(cur);cur=w}else cur=x});
+  if(cur)lines.push(cur);return lines;
+}
+function drawFrame(img,text,p,idx){
+  ctx.fillStyle='#000';ctx.fillRect(0,0,W,H);
+  if(img){
+    var z=(idx%2?1.14-0.14*p:1+0.14*p);var ih=img.height*0.94;var s=Math.max(W/img.width,H/ih)*z;var w=img.width*s,h=ih*s;
+    ctx.drawImage(img,0,0,img.width,ih,(W-w)/2,(H-h)/2,w,h);
+  }else{var g=ctx.createLinearGradient(0,0,0,H);g.addColorStop(0,'#1e3a8a');g.addColorStop(1,'#111827');ctx.fillStyle=g;ctx.fillRect(0,0,W,H)}
+  var gr=ctx.createLinearGradient(0,H*0.6,0,H);gr.addColorStop(0,'rgba(0,0,0,0)');gr.addColorStop(1,'rgba(0,0,0,.8)');ctx.fillStyle=gr;ctx.fillRect(0,H*0.6,W,H*0.4);
+  ctx.font='700 44px "Noto Sans Devanagari",system-ui,sans-serif';ctx.textAlign='center';ctx.textBaseline='middle';
+  var ls=wrap(text,W-90),lh=66,y=H-150-(ls.length-1)*lh;
+  ctx.lineWidth=8;ctx.strokeStyle='#000';ctx.lineJoin='round';ctx.fillStyle='#fff';
+  ls.forEach(function(l,i){ctx.strokeText(l,W/2,y+i*lh);ctx.fillText(l,W/2,y+i*lh)});
+}
+function pickMime(){
+  var c=['video/mp4;codecs=avc1,mp4a.40.2','video/mp4','video/webm;codecs=vp9,opus','video/webm;codecs=vp8,opus','video/webm'];
+  for(var i=0;i<c.length;i++)if(window.MediaRecorder&&MediaRecorder.isTypeSupported(c[i]))return c[i];return '';
+}
+var speakTexts=[];
+$('spk').onclick=function(){
+  if(!window.speechSynthesis)return;speechSynthesis.cancel();
+  speakTexts.forEach(function(t){var u=new SpeechSynthesisUtterance(t);u.lang='hi-IN';speechSynthesis.speak(u)});
+};
+async function record(imgs,scenes,secs,audioFile){
+  var stream=cv.captureStream(30);var actx=null;
+  if(audioFile){
+    try{actx=new (window.AudioContext||window.webkitAudioContext)();
+      var buf=await actx.decodeAudioData(await audioFile.arrayBuffer());
+      var dest=actx.createMediaStreamDestination();var src=actx.createBufferSource();src.buffer=buf;src.connect(dest);
+      dest.stream.getAudioTracks().forEach(function(t){stream.addTrack(t)});
+      secs=Math.max(secs*scenes.length,buf.duration)/scenes.length; // video at least as long as audio
+      var started=false;
+    }catch(e){log('Audio file padh nahi paya, bina awaaz ke bana rahi hoon.');actx=null}
+  }
+  var mime=pickMime();
+  var rec=new MediaRecorder(stream,mime?{mimeType:mime,videoBitsPerSecond:3500000}:undefined);
+  var chunks=[];rec.ondataavailable=function(e){if(e.data&&e.data.size)chunks.push(e.data)};
+  var done=new Promise(function(r){rec.onstop=r});
+  drawFrame(imgs[0],scenes[0],0,0);
+  rec.start(500);if(actx){await actx.resume();src.start()}
+  var total=secs*scenes.length,t0=performance.now();
+  while(true){
+    var el=(performance.now()-t0)/1000;if(el>=total)break;
+    var i=Math.min(scenes.length-1,Math.floor(el/secs)),p=(el-i*secs)/secs;
+    drawFrame(imgs[i],scenes[i],p,i);
+    $('pg').value=el/total;
+    await new Promise(function(r){requestAnimationFrame(r)});
+  }
+  rec.stop();await done;if(actx)actx.close();
+  var type=(rec.mimeType||mime||'video/webm').split(';')[0];
+  return new Blob(chunks,{type:type});
+}
+$('go').onclick=async function(){
+  var story=$('story').value.trim();if(!story){log('Pehle kahani likho.');return}
+  var go=$('go');go.disabled=true;$('out').innerHTML='';$('pg').hidden=false;$('pg').value=0;
+  try{
+    var scenes=split(story,+$('maxs').value);speakTexts=scenes;
+    log.base='Scenes: '+scenes.length+'\nImage prompts ban rahe hain...';log(log.base);
+    var chr=$('chr').value.trim();
+    var pr=await enPrompts(scenes,chr);
+    var imgs=[];
+    for(var i=0;i<scenes.length;i++){
+      log.base='Image '+(i+1)+' / '+scenes.length+' ban rahi hai (screen on rakho)';log(log.base);
+      $('pg').value=i/scenes.length;var p='Realistic cinematic photograph, natural light, 9:16. '+pr[i]+'. Main character: '+chr+'.';
+      var im=await genImage(p,12345);imgs.push(im);
+      if(im){drawFrame(im,scenes[i],0,i)}
+    }
+    log('Video record ho rahi hai... page band mat karo.');
+    var blob=await record(imgs,scenes,+$('sec').value,$('aud').files[0]);
+    var ext=blob.type.indexOf('mp4')>=0?'mp4':'webm';
+    var url=URL.createObjectURL(blob);
+    $('out').innerHTML='<a class="dl" download="video.'+ext+'" href="'+url+'">⬇️ Video download karo (.'+ext+', '+(blob.size/1048576).toFixed(1)+' MB)</a>';
+    window.__lastBlob=blob;
+    var fails=imgs.filter(function(x){return !x}).length;
+    log('Ho gaya! '+(fails?fails+' image nahi ban payi (neela background laga hai). ':'')+(window.speechSynthesis?'':''));
+    if(window.speechSynthesis)$('spk').hidden=false;
+  }catch(e){log('Error: '+e.message)}
+  go.disabled=false;
+};
+})();
+</script>
+</body>
+</html>
